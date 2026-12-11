@@ -662,14 +662,14 @@ def _run_claimed_gateway(
             from nanobot.agent.dream import run_dream
 
             result = await run_dream(agent, commit_prefix="dream: periodic memory consolidation")
+            if result.commit_sha:
+                logger.info("Dream commit: {}", result.commit_sha)
             if result.error:
-                logger.warning("Dream did not complete ({})", result.error)
-            elif not result.had_input:
+                raise RuntimeError(result.error)
+            if not result.had_input:
                 logger.info("Dream: nothing to process")
             else:
                 logger.info("Dream completed the pending history range")
-            if result.commit_sha:
-                logger.info("Dream commit: {}", result.commit_sha)
             return None
 
         if job.name == "heartbeat":

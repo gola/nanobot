@@ -1683,6 +1683,58 @@ def test_heartbeat_empty_response_is_not_evaluated(monkeypatch, tmp_path: Path) 
             assert run.error == expected_error
 
 
+def test_scheduled_dream_records_a_returned_error(monkeypatch, tmp_path: Path) -> None:
+    from nanobot.agent.dream import DreamResult
+    from nanobot.cron.service import CronService
+
+    config_file = _write_instance_config(tmp_path)
+    config = Config()
+    config.agents.defaults.workspace = str(tmp_path / "workspace")
+    config.agents.defaults.dream.enabled = True
+
+    class _TestCron(CronService):
+        def register_system_job(self, job: CronJob) -> CronJob:
+            registered = super().register_system_job(job)
+            if job.id == "heartbeat":
+                raise _StopGatewayError("stop")
+            return registered
+
+    class _DreamAgent(_GatewayAgentContractStub):
+        model = "test-model"
+        context = SimpleNamespace(memory=MemoryStore(config.workspace_path))
+
+        @classmethod
+        def from_config(cls, config, bus=None, *, provider, **_kwargs):
+            agent = cls()
+            agent.provider = provider
+            return agent
+
+    run_dream = AsyncMock(return_value=DreamResult(error="synthetic Dream failure"))
+    monkeypatch.setattr("nanobot.agent.dream.run_dream", run_dream)
+
+    cron = _TestCron(tmp_path / "cron" / "jobs.json")
+    _patch_cli_command_runtime(
+        monkeypatch,
+        config,
+        session_manager=lambda _path: _EmptyGatewaySessionManager(),
+        cron_service=lambda *_args, **_kwargs: cron,
+    )
+    _patch_fake_agent_loop(monkeypatch, "nanobot.cli.gateway_runtime.AgentLoop", _DreamAgent)
+    monkeypatch.setattr(
+        "nanobot.cli.gateway_runtime.ensure_webui_session_archives", AsyncMock(return_value=[]),
+    )
+    result = runner.invoke(app, ["gateway", "--config", str(config_file)])
+    assert isinstance(result.exception, _StopGatewayError), repr(result.exception)
+
+    assert asyncio.run(cron.run_job("dream"))
+    run_dream.assert_awaited_once()
+    job = cron.get_job("dream")
+    assert job is not None
+    (run,) = job.state.run_history
+    assert run.status == "error"
+    assert run.error == "synthetic Dream failure"
+
+
 # ---------------------------------------------------------------------------
 # WebUI CLI command, dev sidecar, browser readiness, and log tailing
 # ---------------------------------------------------------------------------

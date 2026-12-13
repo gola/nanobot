@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from loguru import logger
 
@@ -65,6 +65,11 @@ def capture_message_reply(
         buttons=ArraySchema(
             ArraySchema(StringSchema("Button label")),
             description="Optional: inline keyboard buttons as list of rows, each row is list of button labels.",
+        ),
+        purpose=StringSchema(
+            "Use auxiliary for progress or a separate message before your final reply. "
+            "A reply (the default) replaces the automatic final reply when sent to the current chat.",
+            enum=["reply", "auxiliary"],
         ),
         required=["content"],
     )
@@ -126,6 +131,7 @@ class MessageTool(Tool):
             "Send separate messages requested by the user or task, optionally with attachments. "
             "For normal replies, including scheduled reminders and reports, answer directly; "
             "the final reply is delivered to the current chat automatically. "
+            "Set purpose to auxiliary for updates that should be followed by a final reply. "
             "Use this tool to deliver generated images via media."
         )
 
@@ -154,10 +160,13 @@ class MessageTool(Tool):
         message_id: str | None = None,
         media: list[str] | None = None,
         buttons: Any = None,
+        purpose: Literal["reply", "auxiliary"] = "reply",
         **kwargs: Any,
     ) -> str:
         from nanobot.utils.helpers import strip_think
 
+        if purpose not in ("reply", "auxiliary"):
+            return ToolResult.error("Error: purpose must be reply or auxiliary")
         content = strip_think(content)
 
         button_rows: list[list[str]] | None = None
@@ -227,7 +236,7 @@ class MessageTool(Tool):
                 return ToolResult.error(f"Error: media path is not allowed: {str(e)}")
 
         metadata = dict(default_metadata) if same_target else {}
-        receipt = _CURRENT_REPLY.get()
+        receipt = _CURRENT_REPLY.get() if purpose == "reply" else None
         if receipt is not None and receipt.target == (channel, chat_id):
             metadata["response_input_ids"] = list(receipt.input_ids)
         if message_id:

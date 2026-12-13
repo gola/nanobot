@@ -28,18 +28,22 @@ def _make_loop(tmp_path: Path) -> AgentLoop:
 class TestMessageToolSuppressLogic:
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("ephemeral, max_iterations", [(False, 2), (True, 2), (False, 1)])
+    @pytest.mark.parametrize("ephemeral, max_iterations, purpose", [
+        (False, 2, None), (True, 2, None), (False, 1, None), (False, 2, "reply"),
+    ])
     async def test_suppress_when_sent_to_same_target(
         self,
         tmp_path: Path,
         ephemeral: bool,
         max_iterations: int,
+        purpose: str | None,
     ) -> None:
         loop = _make_loop(tmp_path)
         loop.settings_store.update(max_tool_iterations=max_iterations)
         tool_call = ToolCallRequest(
             id="call1", name="message",
-            arguments={"content": "Hello", "channel": "feishu", "chat_id": "chat123"},
+            arguments={"content": "Hello", "channel": "feishu", "chat_id": "chat123",
+                       **({"purpose": purpose} if purpose else {})},
         )
         calls = iter([
             LLMResponse(content="", tool_calls=[tool_call]),
@@ -68,6 +72,35 @@ class TestMessageToolSuppressLogic:
             assert session is not None
             assert not session.metadata.get("_stopped_at_iteration_limit")
             assert all(m.get("role") != "assistant" or m.get("tool_calls") or m.get("content") == "Done" for m in session.messages)
+
+    @pytest.mark.asyncio
+    async def test_same_target_auxiliary_send_keeps_final_reply(self, tmp_path: Path) -> None:
+        loop = _make_loop(tmp_path)
+        update = "The report will follow."
+        report = "Finding confirmed. Option A: retry. Option B: restart. Reply A or B."
+        loop.provider.chat_stream_with_retry = AsyncMock(side_effect=[
+            LLMResponse(content="", tool_calls=[ToolCallRequest(
+                id="progress", name="message", arguments={"content": update, "purpose": "auxiliary"},
+            )]),
+            LLMResponse(content=report, tool_calls=[]),
+        ])
+        msg = InboundMessage("qq", "owner", "owner", "Give me a report", metadata={
+            INBOUND_META_TURN_ID: "report-turn", "message_id": "inbound",
+        })
+
+        await loop._dispatch_one(msg, asyncio.Queue())
+
+        messages = []
+        while not loop.bus.outbound.empty():
+            outbound = loop.bus.outbound.get_nowait()
+            if outbound.event is None:
+                messages.append(outbound)
+        assert [outbound.content for outbound in messages] == [update, report]
+        tool_msg, result = messages
+        assert tool_msg.metadata["message_id"] == "inbound"
+        assert "response_input_ids" not in tool_msg.metadata
+        assert (result.channel, result.chat_id) == ("qq", "owner")
+        assert result.metadata["response_input_ids"] == ["user:report-turn"]
 
     @pytest.mark.asyncio
     async def test_not_suppress_when_sent_to_different_target(self, tmp_path: Path) -> None:

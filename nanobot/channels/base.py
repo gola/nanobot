@@ -387,6 +387,7 @@ class BaseChannel(ABC):
         session_generation: str | None = None,
         *,
         assign_input_id: bool = True,
+        allow_streaming: bool = True,
     ) -> bool:
         """Handle a message after checking its authorization subject.
 
@@ -414,7 +415,7 @@ class BaseChannel(ABC):
         meta = metadata or {}
         if assign_input_id:
             meta = {**meta, INBOUND_META_INPUT_ID: f"input:{uuid4().hex}"}
-        if self.supports_streaming:
+        if allow_streaming and self.supports_streaming:
             meta = {**meta, "_wants_stream": True}
 
         msg = InboundMessage(

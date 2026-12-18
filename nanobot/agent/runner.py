@@ -208,6 +208,7 @@ class _PendingLengthRecovery:
 class _LengthRecoveryState:
     parts: list[str] = field(default_factory=list)
     attempts: int = 0
+    consecutive_tool_truncations: int = 0
     next_effort_override: str | None = None
     pending: _PendingLengthRecovery | None = None
 
@@ -222,6 +223,7 @@ class _LengthRecoveryState:
     def reset(self) -> None:
         self.parts.clear()
         self.attempts = 0
+        self.consecutive_tool_truncations = 0
         self.next_effort_override = None
 
     def take_effort_override(self) -> str | None:
@@ -259,6 +261,9 @@ class _LengthRecoveryState:
         effective_effort: str | None,
     ) -> tuple[bool, str, str]:
         self.attempts += 1
+        self.consecutive_tool_truncations = (
+            self.consecutive_tool_truncations + 1 if response.has_tool_calls else 0
+        )
         has_visible = not is_blank_text(clean)
         if response.has_tool_calls:
             self.parts.clear()
@@ -486,11 +491,21 @@ class _AgentRunSession:
     last_tool_reply_state: Literal["all_replied_directly", "awaiting_model"] | None = None
     followup_requested: bool = False
 
+    @property
+    def needs_tool_summary(self) -> bool:
+        return (
+            self.length_recovery.consecutive_tool_truncations == _MAX_LENGTH_RECOVERIES
+            and self.spec.finalize_on_max_iterations != "handoff"
+        )
+
     async def end_length_segment(self, *, interrupted: bool) -> None:
         segment = self.length_recovery.take_pending(interrupted=interrupted)
         if segment is None:
             return
-        if not interrupted:
+        if not interrupted and self.needs_tool_summary:
+            prompt = render_template("agent/length_recovery.md", part="tool_summary", strip=True)
+            self.messages.append(_internal_continuation(prompt))
+        elif not interrupted:
             self.messages.append({
                 **segment.recovery_message,
                 HIDDEN_HISTORY_META: internal_continuation_meta(),
@@ -628,6 +643,10 @@ class AgentRunner:
             or await self._continuation_prompt(spec) is not None
         ):
             context = await self._prepare_iteration(session)
+            # A fresh input in _prepare_iteration interrupts the recovery chain.
+            if session.needs_tool_summary:
+                await self._finish_truncated_tools(session, context)
+                return await session.build_result()
             request_message_count = len(messages)
             request_messages = compaction.request_messages(messages)
             iteration_effort_override = session.length_recovery.take_effort_override()
@@ -1623,6 +1642,52 @@ class AgentRunner:
             return True
         session.failure_error_kind = failure_kind
         return False
+
+    async def _finish_truncated_tools(
+        self, session: _AgentRunSession, context: AgentHookContext,
+    ) -> None:
+        """Use the last recovery slot without entering tool dispatch or empty-answer retries."""
+        try:
+            response = await self._request_no_tools(
+                session.spec,
+                session.compaction.request_messages(session.messages),
+                request_state=session.request_state,
+                transcript=session.messages,
+                reasoning_effort_override=session.length_recovery.take_effort_override(),
+            )
+        except (ExecutionControlError, ProviderStateCommitError):
+            raise
+        except Exception as exc:
+            logger.warning("Tool truncation summary failed ({})", type(exc).__name__)
+        else:
+            session.conversation_state.observe_response(
+                response, session.messages, adopt_candidate_state=False,
+            )
+            usage = await self._record_request_usage(session.spec, session.request_state, response)
+            session.round_usages.append(usage)
+            session.usage = LLMUsage.combine(session.usage, usage)
+            context.response = response
+            context.usage = usage
+            if response.finish_reason == "stop" and not response.has_tool_calls:
+                _, visible = extract_reasoning(
+                    response.reasoning_content, response.thinking_blocks, response.content,
+                )
+                clean = session.hook.finalize_content(context, visible)
+                if not is_blank_text(clean):
+                    self._append_final_message(session.messages, clean, session.response_input_ids)
+                    session.final_content = context.final_content = clean
+                    session.pending_stream_content = clean
+                    session.stop_reason = context.stop_reason = "tool_call_truncation"
+                    await session.hook.after_iteration(context)
+                    return
+
+        if session.hook.wants_streaming():
+            await session.hook.on_stream_end(context, resuming=False)
+        await self._try_recover_after_failure(
+            session, context, phase="after tool truncation summary",
+            stop_reason="empty_final_response", error="empty_final_response",
+            failure_kind="tool_call_truncation", can_make_followup_request=False,
+        )
 
     async def _finalize_budget_exhausted(self, session: _AgentRunSession) -> None:
         await session.end_length_segment(interrupted=False)

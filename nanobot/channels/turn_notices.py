@@ -8,6 +8,8 @@ def turn_failure_notice_text(notice: TurnFailureNotice) -> str:
     if notice.failure_kind == "model":
         if notice.failure_error_kind == "context_window_exceeded":
             return "This request exceeds the model's context window. Shorten your input or start a new session with /new."
+        if notice.failure_error_kind == "tool_call_truncation":
+            return "Repeated tool calls exceeded the output limit. No partial report was available."
         if notice.failure_error_kind == "empty_final_response_length":
             return "The model reached its output limit before returning a final answer."
         if notice.failure_error_kind == "empty_final_response":

@@ -22,6 +22,10 @@ Truncated tool call(s): {{ tool_names | join(', ') }}.
 
 Any preamble text above was already delivered to the user; do not repeat it.
 {% endif %}
+{% elif part == 'tool_summary' %}
+The last tool calls were cut off and were NOT executed. The task is incomplete.
+Tools are disabled. Give a brief partial report in the user's language using only confirmed results.
+Distinguish what was verified from what remains unfinished. Do not repeat earlier updates or request tools.
 {% elif part == 'finalization_retry' %}
 Please provide your response to the user based on the conversation above.
 {% elif part == 'budget_exhausted_finalization' %}

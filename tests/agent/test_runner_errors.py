@@ -629,3 +629,128 @@ async def test_runner_length_recovery_reasoning_tool_truncation_and_salvage():
     assert result.final_content == "clean retry result"
     tc_efforts = [call.kwargs["reasoning_effort"] for call in provider.chat_stream_with_retry.await_args_list]
     assert tc_efforts == ["max", "max", "low"]
+
+
+def _truncated_call():
+    return LLMResponse(
+        content="", finish_reason="length",
+        tool_calls=[ToolCallRequest(id="partial", name="apply_patch", arguments={})],
+    )
+
+
+async def _run_tool_recovery(responses, *, max_iterations=8, inspected=False, **overrides):
+    from nanobot.agent.runner import AgentRunner
+
+    tools = MagicMock()
+    tools.get_definitions.return_value = [
+        {"type": "function", "function": {"name": name}} for name in ("inspect", "apply_patch")
+    ]
+    tools.execute = AsyncMock(return_value="Found two files")
+    provider = MagicMock(spec=LLMProvider)
+    provider.chat_stream_with_retry = AsyncMock(side_effect=responses)
+    result = await AgentRunner().run(make_run_spec(
+        provider, model="test-model", tools=tools, max_iterations=max_iterations,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+        initial_messages=[{"role": "user", "content": "Check and update the files."}],
+        **overrides,
+    ))
+    if inspected:
+        tools.execute.assert_awaited_once()
+        assert result.tools_used == ["inspect"]
+    else:
+        tools.execute.assert_not_awaited()
+    requests = [call.kwargs for call in provider.chat_stream_with_retry.await_args_list]
+    return result, requests
+
+
+@pytest.mark.asyncio
+async def test_repeated_truncated_tools_reserve_last_recovery_for_summary():
+    async def respond(**kwargs):
+        if kwargs.get("tools"):
+            return _truncated_call()
+        return LLMResponse(content="Files inspected. The edit is still pending.")
+
+    result, requests = await _run_tool_recovery(respond, max_iterations=4)
+    assert [bool(call.get("tools")) for call in requests] == [True, True, True, False]
+    assert "incomplete" in requests[-1]["messages"][-1]["content"]
+    assert len(result.round_usages) == 4
+    assert result.stop_reason == "tool_call_truncation"
+    assert result.final_content == "Files inspected. The edit is still pending."
+    assert result.messages[-1]["content"] == result.final_content
+    assert result.pending_stream_content == result.final_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [
+    LLMResponse(content=""),
+    LLMResponse(content="ignored", finish_reason="length"),
+    LLMResponse(content="ignored", finish_reason="refusal"),
+    LLMResponse(content="ignored", finish_reason="error"),
+    LLMResponse(content="ignored", finish_reason="stop", tool_calls=_truncated_call().tool_calls),
+    LLMResponse(content="ignored", finish_reason="tool_calls", tool_calls=_truncated_call().tool_calls),
+    TimeoutError("ignored"),
+])
+async def test_tool_summary_failure_never_retries_or_dispatches(last):
+    result, requests = await _run_tool_recovery([_truncated_call() for _ in range(3)] + [last])
+    assert len(requests) == 4 and not requests[-1].get("tools")
+    assert result.stop_reason == "empty_final_response"
+    assert result.failure_error_kind == "tool_call_truncation"
+    assert result.final_content is None
+    assert "ignored" not in str(result.messages)
+
+
+@pytest.mark.asyncio
+async def test_fresh_input_interrupts_tool_summary_before_request():
+    responses = [_truncated_call() for _ in range(3)] + [LLMResponse(content="Updated request")]
+    injected = False
+
+    async def inject():
+        nonlocal injected
+        if len(responses) == 1 and not injected:
+            injected = True
+            return [{"role": "user", "content": "Check another file instead."}]
+        return []
+
+    async def respond(**kwargs):
+        return responses.pop(0)
+
+    result, requests = await _run_tool_recovery(respond, injection_callback=inject)
+    assert result.had_injections and result.stop_reason == "completed"
+    assert len(requests) == 4 and requests[-1].get("tools")
+    assert "Check another file" in requests[-1]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_length_retries_keep_tools_available():
+    result, requests = await _run_tool_recovery([
+        _truncated_call(), LLMResponse(content="Checking", finish_reason="length"),
+        _truncated_call(), LLMResponse(content="Done"),
+    ])
+    assert result.final_content == "Done"
+    assert len(requests) == 4 and all(call.get("tools") for call in requests)
+
+
+@pytest.mark.asyncio
+async def test_tool_summary_keeps_confirmed_results_without_replaying_tools():
+    inspect = LLMResponse(
+        content=None, finish_reason="tool_calls",
+        tool_calls=[ToolCallRequest(id="inspect-1", name="inspect", arguments={})],
+    )
+    result, requests = await _run_tool_recovery([
+        inspect, _truncated_call(), _truncated_call(), _truncated_call(),
+        LLMResponse(content="Two files found. The edit is still pending."),
+    ], inspected=True)
+    assert len(requests) == 5 and not requests[-1].get("tools")
+    evidence = [m for m in requests[-1]["messages"] if m["role"] == "tool"]
+    assert len(evidence) == 1 and "Found two files" in evidence[0]["content"]
+    assert result.stop_reason == "tool_call_truncation"
+
+
+@pytest.mark.asyncio
+async def test_tool_summary_does_not_expand_a_short_iteration_budget():
+    result, requests = await _run_tool_recovery(
+        [_truncated_call() for _ in range(3)],
+        max_iterations=3, finalize_on_max_iterations=False,
+    )
+    assert len(requests) == 3 and all(call.get("tools") for call in requests)
+    assert result.stop_reason == "max_iterations"

@@ -56,6 +56,12 @@ Omitting `allowFrom` enables pairing-only mode. A new private sender should get 
 
 </details>
 
+## Optional streaming for direct text replies
+
+Set `channels.qq.streaming` to `true` or enable **Stream direct text replies as Markdown** in QQ settings. It defaults to off. Streaming uses Markdown even when ordinary replies use plain text. Groups, guild DMs, slash commands and messages with attachments keep their usual delivery path.
+
+Try a direct question that needs a few sentences. The answer should grow in one bubble. A tool call can leave a separate progress bubble. If QQ rejects the first frame, nanobot can send an ordinary reply. If a write is unconfirmed, nanobot avoids replaying the answer, so an incomplete bubble is possible. A long reply may end in a separate message containing only the remaining text, subject to QQ accepting that message.
+
 ## Apply the settings
 
 In the WebUI, follow any restart prompt and keep the launcher running for the first test. You do not need to start another gateway. For unattended operation afterward, use [background or service mode](../cli-reference.md#gateway).
